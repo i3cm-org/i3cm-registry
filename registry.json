@@ -1,0 +1,17 @@
+{
+ "format": 1,
+ "keys": [
+  { "id": "i3cm-org-2026-11", "publicKey": "96100e00125d0d57c2415ba8719287f3b92007d866ded9196e2d5c53cf0f48b5" }
+ ],
+ "modules": [
+  {
+   "name": "example",
+   "version": "0.6.0",
+   "requires": ["base"],
+   "sha256": "559e113f273f46cd2191b7ea0b3b3ff42b575349833633059538e91ebcc33b85",
+   "package": "https://github.com/i3cm-org/i3cm-example-module/releases/download/v0.6.0/example-0.6.0.tar.gz",
+   "signature": "https://github.com/i3cm-org/i3cm-example-module/releases/download/v0.6.0/example-0.6.0.tar.gz.sig",
+   "key": "i3cm-org-2026-11"
+  }
+ ]
+}

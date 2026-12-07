@@ -3,6 +3,7 @@
 
 The three workflows call this tool and nothing else signs:
 
+    tufrepo.py plan      --repo <tuf checkout> --config tuf-config.json      (no keys; what root would change)
     tufrepo.py root      --repo <tuf checkout> --config tuf-config.json      (TUF_ROOT_KEY[_NEXT] only)
     tufrepo.py resign    --repo <tuf checkout> --entries entries --config tuf-config.json
     tufrepo.py publish   --repo <tuf checkout> --entries entries --config tuf-config.json
@@ -875,6 +876,23 @@ def root_summary(old: Metadata[Root] | None, new: Metadata[Root]) -> str:
     return "\n".join(lines)
 
 
+def write_summary(text: str) -> None:
+    step = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step:
+        with open(step, "a") as f:
+            f.write(f"```\n{text}\n```\n")
+
+
+def cmd_plan(args) -> None:
+    """What the next root would change (keys, thresholds, expiry), unsigned; for the approver."""
+    cfg = load_config(Path(args.config))
+    repo = Repo(Path(args.repo))
+    old = repo.root()
+    summary = root_summary(old, build_root(cfg, old.signed.version + 1 if old else 1))
+    print(summary)
+    write_summary("next root, not signed yet:\n" + summary)
+
+
 def cmd_root(args) -> None:
     """Writes the next root, signed by the root key (and the next root key); nothing else."""
     for var in ("TUF_TARGETS_KEY", "TUF_SNAPSHOT_KEY", "TUF_TIMESTAMP_KEY"):
@@ -908,10 +926,7 @@ def cmd_root(args) -> None:
         with open(out, "a") as f:
             f.write(f"name={name}\n")
             f.write(f"root={base64.b64encode((repo.meta / name).read_bytes()).decode()}\n")
-    step = os.environ.get("GITHUB_STEP_SUMMARY")
-    if step:
-        with open(step, "a") as f:
-            f.write(f"```\n{summary}\n```\n")
+    write_summary(summary)
 
 
 def verified_root(repo: Repo) -> Metadata[Root]:
@@ -1058,10 +1073,10 @@ def cmd_verify(args) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("root", "resign", "publish", "timestamp", "check", "pending", "verify"):
+    for name in ("plan", "root", "resign", "publish", "timestamp", "check", "pending", "verify"):
         p = sub.add_parser(name)
         p.add_argument("--repo", required=name != "check")
-        if name in ("root", "resign", "publish", "timestamp"):
+        if name in ("plan", "root", "resign", "publish", "timestamp"):
             p.add_argument("--config", required=True)
         if name in ("resign", "publish", "check", "pending"):
             p.add_argument("--entries", required=True)
@@ -1071,7 +1086,7 @@ def main() -> int:
             p.add_argument("--allow-expired", action="store_true")
     args = ap.parse_args()
     try:
-        {"root": cmd_root, "resign": cmd_resign, "publish": cmd_publish, "timestamp": cmd_timestamp,
+        {"plan": cmd_plan, "root": cmd_root, "resign": cmd_resign, "publish": cmd_publish, "timestamp": cmd_timestamp,
          "check": cmd_check, "pending": cmd_pending, "verify": cmd_verify}[args.cmd](args)
     except Fail as e:
         print(f"error: {e}", file=sys.stderr)

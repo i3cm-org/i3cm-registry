@@ -1,10 +1,11 @@
 # Writes the next root of the signed list and signs targets, snapshot and timestamp again under
-# it. Started by hand only, from main. Two jobs, so that the root key and the other keys never
-# meet in one job:
+# it. Started by hand only, from main. The root key and the other keys never meet in one job:
 #
+#   plan    no secrets: shows what the next root changes (keys and thresholds per role,
+#           expiry), so that the approver of the next job reads it before approving.
 #   root    environment tuf-root (approval of the owner), secrets TUF_ROOT_KEY and, for a change
 #           of the root key, TUF_ROOT_KEY_NEXT: writes <n>.root.json, signed by the previous root
-#           key and by the new one, and prints what changes (keys, expiry) for the approver.
+#           key and by the new one.
 #   resign  environment tuf-publish, secrets TUF_TARGETS_KEY, TUF_SNAPSHOT_KEY, TUF_TIMESTAMP_KEY:
 #           takes that file, checks the whole root chain from 1.root.json, signs targets (the
 #           first time from entries/, later the published targets), snapshot and timestamp, and
@@ -25,8 +26,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  root:
+  plan:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the signing tool's libraries (pinned by hash)
+        run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: What the next root changes
+        run: |
+          set -eu
+          if git rev-parse -q --verify refs/remotes/origin/tuf > /dev/null; then
+            git worktree add --detach tuf origin/tuf
+          else
+            mkdir tuf
+          fi
+          python tools/tufrepo.py plan --repo tuf --config tuf-config.json
+
+  root:
+    needs: plan
     runs-on: ubuntu-24.04
     environment: tuf-root
     timeout-minutes: 10

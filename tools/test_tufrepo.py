@@ -255,7 +255,9 @@ class Workflows(Base):
     def test_root_and_resign_keep_the_keys_apart(self):
         self.assertIn("root keys only", self.l.refused("root", "--repo", str(self.l.repo), "--config",
                                                        str(self.l.config), keys=dict(ROOT_KEYS, **OTHER_KEYS)))
+        self.assertIn("root 1: expires", self.l.ok("plan", "--repo", str(self.l.repo), "--config", str(self.l.config)))
         self.l.ok("root", "--repo", str(self.l.repo), "--config", str(self.l.config), keys=ROOT_KEYS)
+        self.assertIn("unchanged", self.l.ok("plan", "--repo", str(self.l.repo), "--config", str(self.l.config)))
         self.assertIn("stays in the root job", self.l.refused(
             "resign", "--repo", str(self.l.repo), "--entries", str(self.l.entries), "--config", str(self.l.config),
             "--offline", keys=dict(ROOT_KEYS, **OTHER_KEYS)))

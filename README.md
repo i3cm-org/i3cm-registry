@@ -48,7 +48,7 @@ the first root, `metadata/1.root.json`, is built into its image.
 | `network-check` | pull requests that change `tools/`, by hand | dry run of the network checks against a local registry and throwaway keys |
 | `tuf-publish` | after a merge into `main` that changes `entries/`, by hand, or started by `tuf-timestamp` | checks the entries again, signs `targets`, `snapshot` and `timestamp` |
 | `tuf-timestamp` | daily | signs a new `timestamp`, renews `snapshot` and `targets` before they expire, opens an issue when the root expires within 90 and within 60 days or the workflow fails twice in a row, and starts `tuf-publish` when entries on `main` are still unsigned |
-| `tuf-root` | by hand | writes the next root (the first run: the first root and the first state), then signs the rest again under it |
+| `tuf-root` | by hand | shows what the next root changes (before the approval), writes it (the first run: the first root and the first state), then signs the rest again under it |
 
 The checks: strict JSON (no duplicate keys, no floating point numbers), exact fields per kind,
 paths, image names in canonical form, references between entries, the bounds the reader in

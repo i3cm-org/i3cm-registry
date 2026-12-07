@@ -3,15 +3,21 @@
 
 The three workflows call this tool and nothing else signs:
 
-    tufrepo.py root      --repo <tuf checkout> --entries entries --config tuf-config.json
+    tufrepo.py root      --repo <tuf checkout> --config tuf-config.json      (TUF_ROOT_KEY[_NEXT] only)
+    tufrepo.py resign    --repo <tuf checkout> --entries entries --config tuf-config.json
     tufrepo.py publish   --repo <tuf checkout> --entries entries --config tuf-config.json
     tufrepo.py timestamp --repo <tuf checkout> --config tuf-config.json
     tufrepo.py check     --entries entries [--repo <tuf checkout>]      (no keys; for pull requests)
-    tufrepo.py verify    --repo <tuf checkout>                           (no keys)
+    tufrepo.py pending   --entries entries --repo <tuf checkout>         (no keys; entries not yet signed?)
+    tufrepo.py verify    --repo <tuf checkout> [--allow-expired]         (no keys)
+
+`root` writes only the next root; `resign` (in a second job, with the other three keys) signs
+targets, snapshot and timestamp under it: the first time from the entries, later from the
+published targets. So the root key and the other keys never meet in one job.
 
 Private keys come only from the environment (TUF_ROOT_KEY, TUF_ROOT_KEY_NEXT, TUF_TARGETS_KEY,
-TUF_SNAPSHOT_KEY, TUF_TIMESTAMP_KEY), are never printed, and must match a public key named in
-tuf-config.json. Accepted forms: PEM (PKCS#8, unencrypted), 64 hex digits (seed), 128 hex digits
+TUF_SNAPSHOT_KEY, TUF_TIMESTAMP_KEY), are never printed, never passed to a subprocess, and must
+match a public key named in tuf-config.json. Accepted forms: PEM (PKCS#8, unencrypted), 64 hex digits (seed), 128 hex digits
 (seed and public key), or the same 32/64 bytes in base64.
 
 Layout of the branch `tuf` (consistent_snapshot):
@@ -19,8 +25,13 @@ Layout of the branch `tuf` (consistent_snapshot):
     metadata/<n>.root.json  metadata/<n>.targets.json  metadata/<n>.snapshot.json  metadata/timestamp.json
     targets/<dir>/<sha256>.<name>
 
-Network checks (cosign signature of own images, packages and their signatures, image sizes)
-run unless --offline is given; the test repositories of i3cm-start use --offline.
+Network checks (cosign signature of own images, packages and their signatures, image sizes
+with skopeo) run unless --offline is given; a missing cosign or skopeo is an error. The test
+repositories of i3cm-start use --offline.
+
+A published image, module or worker target never changes: the only change allowed is
+`withdrawn` from false to true (and `imageBytes`, which this tool writes). A changed release set
+needs a higher `serial`. Both are checked against every state ever published on `tuf`.
 """
 
 from __future__ import annotations
@@ -41,6 +52,7 @@ import urllib.request
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from securesystemslib.signer import CryptoSigner, SSlibKey
 from tuf.api.metadata import (
@@ -64,6 +76,12 @@ ENV = {
 }
 MAX_TARGET = 1024 * 1024
 SPEC_VERSION = "1.0.31"
+U64_MAX = 2**64 - 1
+# Packages are read into memory by the workflow; a module package is far below this.
+MAX_PACKAGE = 1024 * 1024 * 1024
+# What the proxy of i3cm-start reads, in the same bounds (crates/trustcheck, crates/policy).
+MAX_FEATURES = 64
+MAX_IMAGE_NAME = 255
 
 
 class Fail(Exception):
@@ -203,9 +221,30 @@ class Repo:
             return None
         return self.load(f"{snap.signed.meta['targets.json'].version}.targets.json")
 
+    def targets_versions(self) -> list[int]:
+        out = []
+        if self.meta.is_dir():
+            for p in self.meta.iterdir():
+                m = re.fullmatch(r"([1-9][0-9]*)\.targets\.json", p.name)
+                if m:
+                    out.append(int(m.group(1)))
+        return sorted(out)
+
+    def history(self) -> dict[str, dict]:
+        """Every target path ever published, with its content in the latest state that had it."""
+        out: dict[str, dict] = {}
+        for v in self.targets_versions():
+            t = self.load(f"{v}.targets.json")
+            for path, tf in t.signed.targets.items():
+                if path.endswith(".json"):
+                    out[path] = strict_json(self.target_bytes(path, tf), f"published {path} (targets {v})")
+        return out
+
     def target_bytes(self, path: str, tf: TargetFile) -> bytes:
         d, _, base = path.rpartition("/")
         p = self.targets_dir / d / f"{tf.hashes['sha256']}.{base}" if d else self.targets_dir / f"{tf.hashes['sha256']}.{base}"
+        if not p.is_file():
+            fail(f"published target {path} ({p.name}) is missing on the branch tuf")
         b = p.read_bytes()
         if hashlib.sha256(b).hexdigest() != tf.hashes["sha256"] or len(b) != tf.length:
             fail(f"published target {path} does not match its metadata")
@@ -272,10 +311,26 @@ def strict_json(data: bytes, where: str):
     except UnicodeDecodeError:
         fail(f"{where}: not UTF-8")
     try:
-        return json.loads(text, object_pairs_hook=pairs, parse_float=no_float,
-                          parse_constant=lambda c: fail(f"{where}: {c}"))
+        obj = json.loads(text, object_pairs_hook=pairs, parse_float=no_float,
+                         parse_constant=lambda c: fail(f"{where}: {c}"))
     except json.JSONDecodeError as e:
         fail(f"{where}: invalid JSON: {e}")
+
+    def no_surrogate(x):
+        # A lone surrogate (\ud800) is valid for Python's json, not for the proxy's reader.
+        if isinstance(x, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in x):
+                fail(f"{where}: a string carries a lone surrogate")
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                no_surrogate(k)
+                no_surrogate(v)
+        elif isinstance(x, list):
+            for v in x:
+                no_surrogate(v)
+
+    no_surrogate(obj)
+    return obj
 
 
 SEG = re.compile(r"[A-Za-z0-9._@:-]+")
@@ -293,16 +348,77 @@ ROLE_NAMES = {"kernel", "kernel-cli", "pkg", "db", "db-cli", "drone", "secret", 
 RELEASE_IMAGE_KEYS = {"db", "kernel", "proxy", "drone", "runner", "ui", "egress"}
 
 
-def semver_key(v: str):
+def semver_key(v):
+    if not isinstance(v, str):
+        return None
     m = SEMVER.fullmatch(v)
     if not m:
         return None
     pre = m.group(4)
     core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if max(core) > U64_MAX:
+        return None  # the proxy reads each part as a 64-bit number
     if pre is None:
         return (core, 1, ())
     ids = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split("."))
+    if any(i[0] == 0 and i[1] > U64_MAX for i in ids):
+        return None
     return (core, 0, ids)
+
+
+def is_int(x) -> bool:
+    return type(x) is int  # not bool
+
+
+def check_format(obj: dict, where: str, fmt: int, kind: str) -> None:
+    if not is_int(obj["format"]) or obj["format"] != fmt or obj["kind"] != kind:
+        fail(f"{where}: format must be {fmt} and kind \"{kind}\"")
+
+
+def canonical_image_name(name: str) -> str | None:
+    """The canonical form the proxy uses (crates/policy image::canonical_name), or None."""
+    if not name or len(name) > MAX_IMAGE_NAME or "@" in name or "/" not in name:
+        return None
+    registry, path = name.split("/", 1)
+    if not ("." in registry or ":" in registry or registry == "localhost"):
+        return None
+    reg = registry.lower()
+    host, port = (reg.rsplit(":", 1) + [None])[:2] if ":" in reg else (reg, None)
+    host = host[:-1] if host.endswith(".") else host
+    if not host or not re.fullmatch(r"[a-z0-9.-]+", host) or host.startswith(".") or ".." in host:
+        return None
+    if port is not None:
+        if not re.fullmatch(r"[0-9]{1,5}", port):
+            return None
+        if port == "443":
+            port = None
+    if host in ("index.docker.io", "registry-1.docker.io"):
+        host = "docker.io"
+    parts = []
+    for part in path.split("/"):
+        if ":" in part:
+            return None
+        part = part.lower()
+        if not (1 <= len(part) <= 128) or not re.fullmatch(r"[a-z0-9]+(?:(?:[._-]|__)[a-z0-9]+)*", part):
+            return None
+        parts.append(part)
+    if host == "docker.io" and len(parts) == 1:
+        parts.insert(0, "library")
+    return f"{host}{':' + port if port else ''}/{'/'.join(parts)}"
+
+
+def is_short_name(s) -> bool:
+    return isinstance(s, str) and re.fullmatch(r"[a-z][a-z0-9]{1,11}", s) is not None
+
+
+def is_module_prefix(s) -> bool:
+    return isinstance(s, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", s) is not None
+
+
+def under_prefix(name: str, prefix: str) -> bool:
+    """A module name belongs to a reserved prefix: the prefix itself or `<prefix>-…`."""
+    bounded = prefix if prefix.endswith("-") else prefix + "-"
+    return name == prefix.rstrip("-") or name.startswith(bounded)
 
 
 def exact_fields(obj, where: str, required: set[str], optional: set[str]) -> None:
@@ -326,8 +442,8 @@ def check_ref(r, where: str) -> None:
         fail(f"{where}.url must be an https address")
     if not isinstance(r["sha256"], str) or not HEX64.fullmatch(r["sha256"]):
         fail(f"{where}.sha256 is not 64 lowercase hex digits")
-    if not isinstance(r["length"], int) or isinstance(r["length"], bool) or r["length"] <= 0:
-        fail(f"{where}.length must be a positive integer")
+    if not is_int(r["length"]) or not 1 <= r["length"] <= MAX_PACKAGE:
+        fail(f"{where}.length must be an integer from 1 to {MAX_PACKAGE}")
 
 
 def read_entries(entries: Path) -> dict[str, bytes]:
@@ -359,7 +475,12 @@ def check_entries(files: dict[str, bytes]) -> dict[str, dict]:
             if m.group(1) == "cosign":
                 if not (text.startswith("-----BEGIN PUBLIC KEY-----\n") and text.rstrip().endswith("-----END PUBLIC KEY-----")):
                     fail(f"{where}: not a PEM public key")
-                serialization.load_pem_public_key(data)
+                try:
+                    k = serialization.load_pem_public_key(data)
+                except ValueError:
+                    fail(f"{where}: not a PEM public key")
+                if not (isinstance(k, ec.EllipticCurvePublicKey) and isinstance(k.curve, ec.SECP256R1)):
+                    fail(f"{where}: a cosign key is ECDSA P-256")
                 cosign_keys.add(f"cosign-{m.group(2)}")
             else:
                 if not re.fullmatch(r"[0-9a-f]{64}\n", text):
@@ -374,10 +495,20 @@ def check_entries(files: dict[str, bytes]) -> dict[str, dict]:
         parsed[rel] = obj
         if rel == "reserved.json":
             exact_fields(obj, where, {"format", "kind", "shortNames", "modulePrefixes"}, set())
-            if obj["format"] != 1 or obj["kind"] != "reserved":
-                fail(f"{where}: format must be 1 and kind \"reserved\"")
+            check_format(obj, where, 1, "reserved")
             if not is_str_list(obj["shortNames"]) or not is_str_list(obj["modulePrefixes"]):
                 fail(f"{where}: shortNames and modulePrefixes are lists of strings")
+            # The same form i3cm-start asks of the short name and the module prefix of a list
+            # of one's own; anything else would reserve nothing.
+            for s in obj["shortNames"]:
+                if not is_short_name(s):
+                    fail(f"{where}: short name {s!r} is not [a-z][a-z0-9]{{1,11}}")
+            for s in obj["modulePrefixes"]:
+                if not is_module_prefix(s):
+                    fail(f"{where}: module prefix {s!r} is not [a-z][a-z0-9-]{{0,63}}")
+            for field in ("shortNames", "modulePrefixes"):
+                if len(set(obj[field])) != len(obj[field]):
+                    fail(f"{where}: {field} names a value twice")
             continue
         m = re.fullmatch(r"releases/([^/]+)\.json", rel)
         if m:
@@ -396,8 +527,7 @@ def check_entries(files: dict[str, bytes]) -> dict[str, dict]:
                 fail(f"{where}: a package name has no /")
             exact_fields(obj, where, {"format", "kind", "name", "version", "package", "sig", "withdrawn"},
                          {"requires", "summary"} if kind == "modules" else {"requires"})
-            if obj["format"] != 1 or obj["kind"] != kind[:-1]:
-                fail(f"{where}: format must be 1 and kind \"{kind[:-1]}\"")
+            check_format(obj, where, 1, kind[:-1])
             if obj["name"] != name or obj["version"] != version:
                 fail(f"{where}: name or version does not match the path")
             check_ref(obj["package"], f"{where}: package")
@@ -408,6 +538,13 @@ def check_entries(files: dict[str, bytes]) -> dict[str, dict]:
                 fail(f"{where}: summary is written by the workflow from the package, never by hand")
     if "reserved.json" not in parsed:
         fail("entries/reserved.json is missing")
+    # Every package of the list of i3cm-org lies under a reserved prefix, so that no list of
+    # one's own can name a package next to it (reserved.json: "all modules of i3cm-org").
+    prefixes = parsed["reserved.json"]["modulePrefixes"]
+    for rel in parsed:
+        m = re.fullmatch(r"(modules|workers)/([^/]+)/[^/]+\.json", rel)
+        if m and not any(under_prefix(m.group(2), p) for p in prefixes):
+            fail(f"entries/{rel}: {m.group(2)} lies under no prefix of reserved.json modulePrefixes")
     # cross checks
     for rel, obj in parsed.items():
         if rel.startswith("images/") and obj.get("cosignKey") is not None and obj["cosignKey"] not in cosign_keys:
@@ -440,12 +577,14 @@ def check_entries(files: dict[str, bytes]) -> dict[str, dict]:
 def check_image(obj: dict, name: str, version: str, where: str) -> None:
     exact_fields(obj, where, {"format", "kind", "name", "version", "digest", "roles", "source", "withdrawn"},
                  {"platforms", "origin", "cosignKey", "asset", "imageBytes"})
-    if obj["format"] != 1 or obj["kind"] != "image":
-        fail(f"{where}: format must be 1 and kind \"image\"")
+    check_format(obj, where, 1, "image")
     if obj["name"] != name or obj["version"] != version:
         fail(f"{where}: name or version does not match the path")
-    if not IMAGE_NAME.fullmatch(name) or ":" in name.split("/", 1)[1] or "@" in name:
+    if (not IMAGE_NAME.fullmatch(name) or ":" in name.split("/", 1)[1] or "@" in name
+            or canonical_image_name(name) != name):
         fail(f"{where}: name must be a canonical image name without tag or digest")
+    if "imageBytes" in obj:
+        fail(f"{where}: imageBytes is read by the workflow from the registry, never written by hand")
     if not isinstance(obj["digest"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", obj["digest"]):
         fail(f"{where}: digest must be sha256: and 64 lowercase hex digits")
     roles = obj["roles"]
@@ -457,10 +596,14 @@ def check_image(obj: dict, name: str, version: str, where: str) -> None:
         fail(f"{where}: role start stands alone and only for ghcr.io/i3cm-org/i3cm-start")
     if name == "ghcr.io/i3cm-org/i3cm-start" and roles != ["start"]:
         fail(f"{where}: the image of i3cm-start carries exactly roles [\"start\"]")
+    if name == "ghcr.io/i3cm-org/i3cm-start" and obj["source"] != "own":
+        fail(f"{where}: the image of i3cm-start is own and signed with cosign")
     if obj["source"] not in ("own", "foreign", "mirror"):
         fail(f"{where}: source must be own, foreign or mirror")
     if (obj["source"] == "mirror") != ("origin" in obj and obj["origin"] is not None):
         fail(f"{where}: origin is required with source mirror and only there")
+    if obj.get("origin") is not None and not isinstance(obj["origin"], str):
+        fail(f"{where}: origin is a string")
     ck = obj.get("cosignKey")
     if ck is not None and (not isinstance(ck, str) or not re.fullmatch(r"cosign-[1-9][0-9]*", ck)):
         fail(f"{where}: cosignKey must be cosign-<n> or null")
@@ -468,6 +611,8 @@ def check_image(obj: dict, name: str, version: str, where: str) -> None:
         fail(f"{where}: an own image is signed with cosign: cosignKey is required")
     if ("asset" in obj) != ("assets" in roles):
         fail(f"{where}: asset is required with role assets and only there")
+    if "asset" in obj and not isinstance(obj["asset"], str):
+        fail(f"{where}: asset is a string")
     if not isinstance(obj["withdrawn"], bool):
         fail(f"{where}: withdrawn must be true or false")
 
@@ -475,13 +620,12 @@ def check_image(obj: dict, name: str, version: str, where: str) -> None:
 def check_release(obj: dict, set_name: str, where: str) -> None:
     exact_fields(obj, where, {"format", "kind", "set", "serial", "start", "images", "kernel", "withdrawn"},
                  {"modules", "workers", "sources"})
-    if obj["format"] != 2 or obj["kind"] != "release":
-        fail(f"{where}: format must be 2 and kind \"release\"")
+    check_format(obj, where, 2, "release")
     if not SET_NAME.fullmatch(set_name) or obj["set"] != set_name:
         fail(f"{where}: set must equal the file name and be [a-z0-9][a-z0-9.-]*")
     s = obj["serial"]
-    if not isinstance(s, int) or isinstance(s, bool) or s < 1:
-        fail(f"{where}: serial must be an integer of at least 1")
+    if not is_int(s) or not 1 <= s <= U64_MAX:
+        fail(f"{where}: serial must be an integer from 1 to 2^64-1")
     exact_fields(obj["start"], f"{where}: start", {"min", "max"}, set())
     lo, hi = semver_key(obj["start"]["min"]), semver_key(obj["start"]["max"])
     if lo is None or hi is None:
@@ -495,6 +639,8 @@ def check_release(obj: dict, set_name: str, where: str) -> None:
     exact_fields(kernel, f"{where}: kernel", {"features"}, {"upgradesFrom"})
     if not is_str_list(kernel["features"]) or not all(SET_NAME.fullmatch(f) for f in kernel["features"]):
         fail(f"{where}: kernel.features must be names")
+    if len(kernel["features"]) > MAX_FEATURES:
+        fail(f"{where}: kernel.features names more than {MAX_FEATURES}")
     if not is_str_list(kernel.get("upgradesFrom", [])):
         fail(f"{where}: kernel.upgradesFrom must be a list of set names")
     need = {"db", "kernel", "proxy", "drone", "runner"}
@@ -507,6 +653,8 @@ def check_release(obj: dict, set_name: str, where: str) -> None:
         fail(f"{where}: images has keys not allowed here: {sorted(images.keys() - allowed)}")
     for role, ref in images.items():
         exact_fields(ref, f"{where}: images.{role}", {"name", "version"}, set())
+        if not isinstance(ref["name"], str) or not isinstance(ref["version"], str):
+            fail(f"{where}: images.{role}: name and version are strings")
     for field in ("modules", "workers"):
         m = obj.get(field, {})
         if not isinstance(m, dict) or not all(isinstance(v, str) for v in m.values()):
@@ -516,35 +664,57 @@ def check_release(obj: dict, set_name: str, where: str) -> None:
 
 
 def check_against_published(parsed: dict[str, dict], repo: Repo | None) -> None:
-    """Serials never go back, and a changed release has a higher serial than the published one."""
+    """Against every state ever published on `tuf`:
+
+    - a published image, module or worker target never changes; allowed is only `withdrawn`
+      from false to true (and `imageBytes`, written by this tool, not by the entry);
+    - the `serial` of a release set never goes back, rises with every change of the set, and
+      a set that was never published needs a serial above every serial published so far.
+
+    A target missing from the entries is withdrawn; brought back, it must be what it was.
+    """
     if repo is None:
         return
-    t = repo.targets()
-    if t is None:
-        return
-    published = {}
-    for path, tf in t.signed.targets.items():
-        if path.startswith("releases/"):
-            published[path] = strict_json(repo.target_bytes(path, tf), f"published {path}")
-    for path, old in published.items():
+    history = repo.history()
+    for path, old in history.items():
         new = parsed.get(path)
         if new is None:
             continue
-        if new["serial"] < old["serial"]:
-            fail(f"entries/{path}: serial {new['serial']} is below the published {old['serial']}")
-        if new != old and new["serial"] == old["serial"]:
-            fail(f"entries/{path}: content changed, serial must rise above {old['serial']}")
-    top = max((o["serial"] for o in published.values()), default=0)
+        if path.startswith(("images/", "modules/", "workers/")):
+            was = {k: v for k, v in old.items() if k != "imageBytes"}
+            if new == was:
+                continue
+            if {k: v for k, v in new.items() if k != "withdrawn"} == {k: v for k, v in was.items() if k != "withdrawn"} \
+                    and was["withdrawn"] is False and new["withdrawn"] is True:
+                continue
+            if was["withdrawn"] is True and new.get("withdrawn") is False:
+                fail(f"entries/{path}: a withdrawn target is not brought back; publish a new version")
+            fail(f"entries/{path}: a published target does not change (only withdrawn: false -> true); "
+                 "publish a new version")
+        elif path.startswith("releases/"):
+            if new["serial"] < old["serial"]:
+                fail(f"entries/{path}: serial {new['serial']} is below the published {old['serial']}")
+            if new != old and new["serial"] == old["serial"]:
+                fail(f"entries/{path}: content changed, serial must rise above {old['serial']}")
+    top = max((o["serial"] for p, o in history.items() if p.startswith("releases/")), default=0)
     for path, new in parsed.items():
-        if path.startswith("releases/") and path not in published and new["serial"] <= top:
+        if path.startswith("releases/") and path not in history and new["serial"] <= top:
             fail(f"entries/{path}: a new set needs a serial above {top}, the highest published one")
 
 
 # ---------------------------------------------------------------- network checks
 
 
+# What a subprocess (cosign, skopeo) sees of the environment: never the TUF_* keys.
+PASS_ENV = ("PATH", "HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "DOCKER_CONFIG", "REGISTRY_AUTH_FILE",
+            "CONTAINERS_REGISTRIES_CONF", "SSL_CERT_FILE", "SSL_CERT_DIR", "TMPDIR", "LANG")
+
+
 def run(cmd: list[str]) -> str:
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    if shutil.which(cmd[0]) is None:
+        fail(f"{cmd[0]} is not installed; the network checks need it (or use --offline where allowed)")
+    env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode != 0:
         fail(f"{' '.join(cmd[:2])} failed: {r.stderr.strip()[-500:]}")
     return r.stdout
@@ -561,8 +731,9 @@ def network_checks(files: dict[str, bytes], parsed: dict[str, dict], targets: di
                     k.flush()
                     run(["cosign", "verify", "--key", k.name, "--insecure-ignore-tlog=true", ref])
                 print(f"cosign signature valid: {ref}")
-            if "imageBytes" not in obj and not obj["withdrawn"]:
+            if not obj["withdrawn"]:
                 sizes = image_bytes(ref)
+                print(f"imageBytes of {ref}: {sizes}")
                 if sizes:
                     obj2 = dict(obj)
                     obj2["imageBytes"] = sizes
@@ -590,17 +761,18 @@ def network_checks(files: dict[str, bytes], parsed: dict[str, dict], targets: di
 
 def fetch(ref: dict, where: str) -> bytes:
     req = urllib.request.Request(ref["url"], headers={"User-Agent": "i3cm-registry-tufrepo"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        data = r.read(ref["length"] + 1)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read(ref["length"] + 1)
+    except OSError as e:
+        fail(f"{where}: {ref['url']} cannot be read: {e}")
     if len(data) != ref["length"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
         fail(f"{where}: length or SHA-256 differ from the entry")
     return data
 
 
 def image_bytes(ref: str) -> dict | None:
-    """Packed size per platform, read from the registry with skopeo."""
-    if shutil.which("skopeo") is None:
-        return None
+    """Packed size per platform, read from the registry with skopeo (required)."""
     raw = json.loads(run(["skopeo", "inspect", "--raw", f"docker://{ref}"]))
     out = {}
     manifests = raw.get("manifests")
@@ -686,38 +858,94 @@ def entry_targets(args, cfg: dict, repo: Repo | None) -> dict[str, bytes]:
     return targets
 
 
+def root_summary(old: Metadata[Root] | None, new: Metadata[Root]) -> str:
+    """What a new root changes, for the person who approves the run."""
+    def keys(md, role):
+        return sorted(md.signed.keys[k].keyval["public"] for k in md.signed.roles[role].keyids)
+
+    lines = [f"root {new.signed.version}: expires {new.signed.expires:%Y-%m-%dT%H:%M:%SZ}"
+             + (f" (root {old.signed.version} expires {old.signed.expires:%Y-%m-%dT%H:%M:%SZ})" if old else "")]
+    for r in ROLES:
+        k_new = keys(new, r)
+        k_old = keys(old, r) if old else None
+        th = new.signed.roles[r].threshold
+        state = "new" if old is None else ("unchanged" if k_old == k_new and old.signed.roles[r].threshold == th
+                                           else f"changed (was {', '.join(k_old)})")
+        lines.append(f"  {r}: {', '.join(k_new)}, threshold {th}: {state}")
+    return "\n".join(lines)
+
+
 def cmd_root(args) -> None:
+    """Writes the next root, signed by the root key (and the next root key); nothing else."""
+    for var in ("TUF_TARGETS_KEY", "TUF_SNAPSHOT_KEY", "TUF_TIMESTAMP_KEY"):
+        if os.environ.get(var, "").strip():
+            fail(f"{var} is set: the root job holds the root keys only")
     cfg = load_config(Path(args.config))
     repo = Repo(Path(args.repo))
     old = repo.root()
     new_root_keys = set(cfg["keys"]["root"])
     if old is None:
         md = build_root(cfg, 1)
-        signers = [signer_from_env("TUF_ROOT_KEY", new_root_keys)]
-        sign(md, signers)
+        sign(md, [signer_from_env("TUF_ROOT_KEY", new_root_keys)])
         md.verify_delegate("root", md)
-        repo.write_meta("1.root.json", md)
-        print("wrote metadata/1.root.json")
-        sign_targets(cfg, repo, md.signed, entry_targets(args, cfg, None))
-        return
-    old_root_keys = {old.signed.keys[k].keyval["public"] for k in old.signed.roles["root"].keyids}
-    md = build_root(cfg, old.signed.version + 1)
-    allowed = old_root_keys | new_root_keys
-    signers = [signer_from_env("TUF_ROOT_KEY", allowed)]
-    nxt = signer_from_env("TUF_ROOT_KEY_NEXT", allowed, required=False)
-    if nxt is not None:
-        signers.append(nxt)
-    sign(md, signers)
-    old.verify_delegate("root", md)  # signed by the previous root
-    md.verify_delegate("root", md)  # and by itself
-    repo.write_meta(f"{md.signed.version}.root.json", md)
-    print(f"wrote metadata/{md.signed.version}.root.json")
-    # Sign the rest again under the new root (new keys of a role take effect here).
+    else:
+        old_root_keys = {old.signed.keys[k].keyval["public"] for k in old.signed.roles["root"].keyids}
+        md = build_root(cfg, old.signed.version + 1)
+        allowed = old_root_keys | new_root_keys
+        signers = [signer_from_env("TUF_ROOT_KEY", allowed)]
+        nxt = signer_from_env("TUF_ROOT_KEY_NEXT", allowed, required=False)
+        if nxt is not None:
+            signers.append(nxt)
+        sign(md, signers)
+        old.verify_delegate("root", md)  # signed by the previous root
+        md.verify_delegate("root", md)  # and by itself
+    name = f"{md.signed.version}.root.json"
+    repo.write_meta(name, md)
+    summary = root_summary(old, md)
+    print(f"wrote metadata/{name}\n{summary}")
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write(f"name={name}\n")
+            f.write(f"root={base64.b64encode((repo.meta / name).read_bytes()).decode()}\n")
+    step = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step:
+        with open(step, "a") as f:
+            f.write(f"```\n{summary}\n```\n")
+
+
+def verified_root(repo: Repo) -> Metadata[Root]:
+    """The newest root, after checking the whole chain from 1.root.json."""
+    vs = repo.root_versions()
+    if not vs:
+        fail("no root yet: run tuf-root first")
+    prev = repo.load("1.root.json")
+    prev.verify_delegate("root", prev)
+    for v in vs[1:]:
+        cur = repo.load(f"{v}.root.json")
+        if cur.signed.version != v:
+            fail(f"{v}.root.json carries version {cur.signed.version}")
+        prev.verify_delegate("root", cur)
+        cur.verify_delegate("root", cur)
+        prev = cur
+    return prev
+
+
+def cmd_resign(args) -> None:
+    """Signs targets, snapshot and timestamp under the newest root (after `root`)."""
+    for var in ("TUF_ROOT_KEY", "TUF_ROOT_KEY_NEXT"):
+        if os.environ.get(var, "").strip():
+            fail(f"{var} is set: the root key stays in the root job")
+    cfg = load_config(Path(args.config))
+    repo = Repo(Path(args.repo))
+    root = verified_root(repo)
     old_t = repo.targets()
-    targets = {}
-    if old_t is not None:
+    if old_t is None:
+        targets = entry_targets(args, cfg, None)  # the first state
+    else:
         targets = {p: repo.target_bytes(p, tf) for p, tf in old_t.signed.targets.items()}
-    sign_targets(cfg, repo, md.signed, targets)
+    sign_targets(cfg, repo, root.signed, targets)
+    print(f"signed targets, snapshot and timestamp under root {root.signed.version}")
 
 
 def cmd_publish(args) -> None:
@@ -749,11 +977,40 @@ def cmd_timestamp(args) -> None:
         sign_timestamp(cfg, repo, root.signed, s, ts)
         print("renewed timestamp")
     days = (root.signed.expires - n).days
-    print(f"root expires in {days} days")
+    notices = [d for d in cfg.get("root_notice_days", []) if days <= d]
+    print(f"root {root.signed.version} expires in {days} days")
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:
             f.write(f"root-days={days}\n")
+            f.write(f"root-version={root.signed.version}\n")
+            # the thresholds of root_notice_days already reached: one issue for each
+            f.write(f"root-notices={' '.join(str(d) for d in notices)}\n")
+
+
+def cmd_pending(args) -> None:
+    """Whether the entries on main differ from the published targets (no keys, no network).
+
+    Prints pending=true|false (also to GITHUB_OUTPUT). Entries that fail the checks count as
+    pending: tuf-publish then fails where it can be seen."""
+    repo = Repo(Path(args.repo))
+    t = repo.targets()
+    try:
+        files = read_entries(Path(args.entries))
+        parsed = check_entries(files)
+        targets = dict(files)
+        reuse_image_bytes(parsed, targets, repo)
+        published = {p: repo.target_bytes(p, tf) for p, tf in t.signed.targets.items()} if t else {}
+        pending = targets != published
+        why = ", ".join(sorted(set(targets) ^ set(published))
+                        + sorted(p for p in set(targets) & set(published) if targets[p] != published[p]))
+    except Fail as e:
+        pending, why = True, f"entries do not pass the checks: {e}"
+    print(f"pending={'true' if pending else 'false'}" + (f" ({why})" if pending else ""))
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write(f"pending={'true' if pending else 'false'}\n")
 
 
 def cmd_check(args) -> None:
@@ -767,7 +1024,7 @@ def cmd_verify(args) -> None:
     """Verifies the whole repository from 1.root.json with python-tuf's own client."""
     from tuf.ngclient import Updater
     from tuf.ngclient.fetcher import FetcherInterface
-    from tuf.api.exceptions import DownloadHTTPError
+    from tuf.api.exceptions import DownloadHTTPError, ExpiredMetadataError
 
     base = Path(args.repo).resolve()
 
@@ -781,7 +1038,14 @@ def cmd_verify(args) -> None:
     with tempfile.TemporaryDirectory() as d:
         u = Updater(metadata_dir=d, metadata_base_url="local:/metadata/", target_base_url="local:/targets/",
                     target_dir=d, fetcher=Local(), bootstrap=(base / "metadata/1.root.json").read_bytes())
-        u.refresh()
+        try:
+            u.refresh()
+        except ExpiredMetadataError as e:
+            if not args.allow_expired:
+                raise
+            # A pull request that repairs an expired list must not fail on the expiry itself.
+            print(f"::warning::the published list has expired ({e}); signatures not checked further")
+            return
         t = Metadata.from_file(str(Path(d) / "targets.json"))
         for path in t.signed.targets:
             info = u.get_targetinfo(path)
@@ -794,18 +1058,21 @@ def cmd_verify(args) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("root", "publish", "timestamp", "check", "verify"):
+    for name in ("root", "resign", "publish", "timestamp", "check", "pending", "verify"):
         p = sub.add_parser(name)
         p.add_argument("--repo", required=name != "check")
-        if name in ("root", "publish", "timestamp"):
+        if name in ("root", "resign", "publish", "timestamp"):
             p.add_argument("--config", required=True)
-        if name in ("root", "publish", "check"):
+        if name in ("resign", "publish", "check", "pending"):
             p.add_argument("--entries", required=True)
+        if name in ("resign", "publish", "check"):
             p.add_argument("--offline", action="store_true")
+        if name == "verify":
+            p.add_argument("--allow-expired", action="store_true")
     args = ap.parse_args()
     try:
-        {"root": cmd_root, "publish": cmd_publish, "timestamp": cmd_timestamp, "check": cmd_check,
-         "verify": cmd_verify}[args.cmd](args)
+        {"root": cmd_root, "resign": cmd_resign, "publish": cmd_publish, "timestamp": cmd_timestamp,
+         "check": cmd_check, "pending": cmd_pending, "verify": cmd_verify}[args.cmd](args)
     except Fail as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

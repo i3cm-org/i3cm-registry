@@ -1,6 +1,11 @@
 # Daily: signs a new timestamp, renews snapshot (under 10 days left) and targets (under 60 days
-# left), opens an issue when the root has 90 or fewer days left, and one when this workflow
-# fails twice in a row. Writes one commit to the branch tuf.
+# left); opens one issue when the root has 90 or fewer days left and one at 60 (per root
+# version, never twice), and one when this workflow fails twice in a row. Writes one commit to
+# the branch tuf. Then it asks whether entries on main are still unsigned (a run of tuf-publish
+# can be dropped by GitHub while another run of the group tuf-write waits) and starts
+# tuf-publish if so; the next day asks again.
+# Secrets of the environment tuf-publish (or of the repository): TUF_TARGETS_KEY,
+# TUF_SNAPSHOT_KEY, TUF_TIMESTAMP_KEY.
 name: tuf-timestamp
 
 on:
@@ -24,10 +29,12 @@ jobs:
     permissions:
       contents: write
       issues: write
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -45,6 +52,8 @@ jobs:
       - name: Verify with python-tuf
         run: python tools/tufrepo.py verify --repo tuf
       - name: Commit to tuf
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           cd tuf
@@ -52,21 +61,35 @@ jobs:
           git config user.email "i3cm-registry@users.noreply.github.com"
           git add -A
           git commit -q -m "timestamp: from main $GITHUB_SHA"
-          cd ..
-          git push origin tuf
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin tuf
       - name: Issue when the root expires soon
-        if: steps.sign.outputs.root-days != '' && fromJSON(steps.sign.outputs.root-days) <= 90
+        if: steps.sign.outputs.root-notices != ''
         env:
           GH_TOKEN: ${{ github.token }}
           DAYS: ${{ steps.sign.outputs.root-days }}
+          ROOT: ${{ steps.sign.outputs.root-version }}
+          NOTICES: ${{ steps.sign.outputs.root-notices }}
         run: |
           set -eu
-          title="Root of the signed list expires in $DAYS days"
-          [ "$DAYS" -le 60 ] && title="$title (second notice)"
-          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+          for n in $NOTICES; do
+            title="Root $ROOT of the signed list expires within $n days"
+            seen=$(gh issue list -R "$GITHUB_REPOSITORY" --state all --limit 500 --json title \
+                     --jq "[.[] | select(.title == \"$title\")] | length")
+            [ "$seen" -eq 0 ] || continue
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
-              --body "Run the workflow tuf-root to write the next root before it expires."
-          fi
+              --body "Root $ROOT expires in $DAYS days. Run the workflow tuf-root to write the next root before it expires."
+          done
+      - name: Entries still unsigned
+        id: pending
+        run: python tools/tufrepo.py pending --repo tuf --entries entries
+      - name: Start tuf-publish for them
+        if: steps.pending.outputs.pending == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::warning::entries on main are not signed yet: starting tuf-publish"
+          gh workflow run tuf-publish.yml -R "$GITHUB_REPOSITORY" --ref main
 
   # Two failures in a row open an issue.
   alarm:

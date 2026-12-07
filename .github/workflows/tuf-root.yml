@@ -1,7 +1,17 @@
-# Writes the next root of the signed list (the first run: 1.root.json and the first targets,
-# snapshot and timestamp) and signs targets, snapshot and timestamp again under it. Started by
-# hand only. Keys and thresholds come from tuf-config.json; a changed root key is signed by the
-# old key (TUF_ROOT_KEY) and the new one (TUF_ROOT_KEY_NEXT). Writes one commit to the branch tuf.
+# Writes the next root of the signed list and signs targets, snapshot and timestamp again under
+# it. Started by hand only, from main. Two jobs, so that the root key and the other keys never
+# meet in one job:
+#
+#   root    environment tuf-root (approval of the owner), secrets TUF_ROOT_KEY and, for a change
+#           of the root key, TUF_ROOT_KEY_NEXT: writes <n>.root.json, signed by the previous root
+#           key and by the new one, and prints what changes (keys, expiry) for the approver.
+#   resign  environment tuf-publish, secrets TUF_TARGETS_KEY, TUF_SNAPSHOT_KEY, TUF_TIMESTAMP_KEY:
+#           takes that file, checks the whole root chain from 1.root.json, signs targets (the
+#           first time from entries/, later the published targets), snapshot and timestamp, and
+#           writes one commit to the branch tuf.
+#
+# Keys and thresholds come from tuf-config.json. The secrets are read from the environment of
+# the job; GitHub falls back to secrets of the repository with the same name.
 name: tuf-root
 
 on:
@@ -19,6 +29,39 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: tuf-root
+    timeout-minutes: 10
+    outputs:
+      name: ${{ steps.sign.outputs.name }}
+      root: ${{ steps.sign.outputs.root }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the signing tool's libraries (pinned by hash)
+        run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: Branch tuf
+        run: |
+          set -eu
+          if git rev-parse -q --verify refs/remotes/origin/tuf > /dev/null; then
+            git worktree add --detach tuf origin/tuf
+          else
+            mkdir tuf
+          fi
+      - name: Sign the root
+        id: sign
+        env:
+          TUF_ROOT_KEY: ${{ secrets.TUF_ROOT_KEY }}
+          TUF_ROOT_KEY_NEXT: ${{ secrets.TUF_ROOT_KEY_NEXT }}
+        run: python tools/tufrepo.py root --repo tuf --config tuf-config.json
+
+  resign:
+    needs: root
+    runs-on: ubuntu-24.04
+    environment: tuf-publish
     timeout-minutes: 20
     permissions:
       contents: write
@@ -26,6 +69,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -37,22 +81,32 @@ jobs:
       - name: Branch tuf
         run: |
           set -eu
-          if git ls-remote --exit-code origin refs/heads/tuf > /dev/null; then
+          if git rev-parse -q --verify refs/remotes/origin/tuf > /dev/null; then
             git worktree add -B tuf tuf origin/tuf
           else
             git worktree add --orphan -b tuf tuf
           fi
+      - name: The new root
+        env:
+          NAME: ${{ needs.root.outputs.name }}
+          ROOT: ${{ needs.root.outputs.root }}
+        run: |
+          set -eu
+          printf '%s' "$NAME" | grep -Eq '^[1-9][0-9]*\.root\.json$' || { echo "::error::no root from the job root"; exit 1; }
+          [ ! -e "tuf/metadata/$NAME" ] || { echo "::error::$NAME exists already"; exit 1; }
+          mkdir -p tuf/metadata
+          printf '%s' "$ROOT" | base64 -d > "tuf/metadata/$NAME"
       - name: Sign
         env:
-          TUF_ROOT_KEY: ${{ secrets.TUF_ROOT_KEY }}
-          TUF_ROOT_KEY_NEXT: ${{ secrets.TUF_ROOT_KEY_NEXT }}
           TUF_TARGETS_KEY: ${{ secrets.TUF_TARGETS_KEY }}
           TUF_SNAPSHOT_KEY: ${{ secrets.TUF_SNAPSHOT_KEY }}
           TUF_TIMESTAMP_KEY: ${{ secrets.TUF_TIMESTAMP_KEY }}
-        run: python tools/tufrepo.py root --repo tuf --entries entries --config tuf-config.json
+        run: python tools/tufrepo.py resign --repo tuf --entries entries --config tuf-config.json
       - name: Verify with python-tuf
         run: python tools/tufrepo.py verify --repo tuf
       - name: Commit to tuf
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           cd tuf
@@ -60,6 +114,6 @@ jobs:
           git config user.email "i3cm-registry@users.noreply.github.com"
           git add -A
           git commit -q -m "root: $(ls metadata | grep -c '\.root\.json$') roots, from main $GITHUB_SHA"
-          cd ..
-          git push origin tuf
-          git -C tuf log -1 --stat >> "$GITHUB_STEP_SUMMARY"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin tuf
+          git log -1 --stat >> "$GITHUB_STEP_SUMMARY"

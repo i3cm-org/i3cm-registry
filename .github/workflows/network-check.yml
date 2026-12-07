@@ -1,0 +1,47 @@
+# Dry run of the network checks of the signing tool (tools/network_check.py): own images in a
+# local registry, signed with a throwaway cosign key; a throwaway package and signature served
+# over https; a throwaway list built from them with the network checks on; and the cases that
+# must be refused (unsigned, another key, a digest not signed, a changed package, no skopeo, no
+# cosign). No secret, nothing published.
+name: network-check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["tools/**", ".github/workflows/network-check.yml"]
+  push:
+    branches: [main]
+    paths: ["tools/**", ".github/workflows/network-check.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      registry:
+        image: docker.io/library/registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
+      - name: Install the signing tool's libraries (pinned by hash)
+        run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: The local registry is plain http for skopeo
+        run: |
+          set -eu
+          mkdir -p "$HOME/.config/containers"
+          printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' > "$HOME/.config/containers/registries.conf"
+          skopeo --version
+          cosign version
+      - name: Dry run
+        run: python -I tools/network_check.py

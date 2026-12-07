@@ -1,0 +1,65 @@
+# Writes the next root of the signed list (the first run: 1.root.json and the first targets,
+# snapshot and timestamp) and signs targets, snapshot and timestamp again under it. Started by
+# hand only. Keys and thresholds come from tuf-config.json; a changed root key is signed by the
+# old key (TUF_ROOT_KEY) and the new one (TUF_ROOT_KEY_NEXT). Writes one commit to the branch tuf.
+name: tuf-root
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tuf-write
+  cancel-in-progress: false
+
+jobs:
+  root:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: tuf-root
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
+      - name: Install the signing tool's libraries (pinned by hash)
+        run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: Branch tuf
+        run: |
+          set -eu
+          if git ls-remote --exit-code origin refs/heads/tuf > /dev/null; then
+            git worktree add -B tuf tuf origin/tuf
+          else
+            git worktree add --orphan -b tuf tuf
+          fi
+      - name: Sign
+        env:
+          TUF_ROOT_KEY: ${{ secrets.TUF_ROOT_KEY }}
+          TUF_ROOT_KEY_NEXT: ${{ secrets.TUF_ROOT_KEY_NEXT }}
+          TUF_TARGETS_KEY: ${{ secrets.TUF_TARGETS_KEY }}
+          TUF_SNAPSHOT_KEY: ${{ secrets.TUF_SNAPSHOT_KEY }}
+          TUF_TIMESTAMP_KEY: ${{ secrets.TUF_TIMESTAMP_KEY }}
+        run: python tools/tufrepo.py root --repo tuf --entries entries --config tuf-config.json
+      - name: Verify with python-tuf
+        run: python tools/tufrepo.py verify --repo tuf
+      - name: Commit to tuf
+        run: |
+          set -eu
+          cd tuf
+          git config user.name "i3cm-registry"
+          git config user.email "i3cm-registry@users.noreply.github.com"
+          git add -A
+          git commit -q -m "root: $(ls metadata | grep -c '\.root\.json$') roots, from main $GITHUB_SHA"
+          cd ..
+          git push origin tuf
+          git -C tuf log -1 --stat >> "$GITHUB_STEP_SUMMARY"

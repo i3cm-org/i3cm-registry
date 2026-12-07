@@ -1,0 +1,12 @@
+{
+  "keys": {
+    "root": ["ad0857e3396abccb2b9ec0e1cc67f701f4bfa44fe632da9c66545bd0ab068459"],
+    "targets": ["af60ccea15736964a5174d2893331953febf6c981e1348c9d693a338a1fc69af"],
+    "snapshot": ["4c480e20afd0aab69d0c7c3486c7f32b91742f3eb04c549c9b8323c45e23b3e5"],
+    "timestamp": ["370a6a5694d261ea1fd525c57eca5e89c7fcebcbf85f09ee68970560a4ef77f7"]
+  },
+  "thresholds": {"root": 1, "targets": 1, "snapshot": 1, "timestamp": 1},
+  "expires_days": {"root": 365, "targets": 180, "snapshot": 30, "timestamp": 7},
+  "renew_days": {"targets": 60, "snapshot": 10},
+  "root_notice_days": [90, 60]
+}

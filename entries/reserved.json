@@ -1,0 +1,6 @@
+{
+ "format": 1,
+ "kind": "reserved",
+ "shortNames": ["org", "i3cm", "i3cmorg", "official"],
+ "modulePrefixes": ["i3cm", "base", "backup", "club", "dms", "example", "farben", "git", "import", "mail", "massmail", "postzugang", "projects", "tasks", "templates", "wiki", "wopi"]
+}

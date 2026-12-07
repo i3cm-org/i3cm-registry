@@ -1,0 +1,8 @@
+# Changes here need the review of the owner of the list.
+/.github/                 @joern-schlingensiepen
+/tools/                   @joern-schlingensiepen
+/tuf-config.json          @joern-schlingensiepen
+/schema/                  @joern-schlingensiepen
+/entries/keys/            @joern-schlingensiepen
+/entries/reserved.json    @joern-schlingensiepen
+/entries/releases/        @joern-schlingensiepen

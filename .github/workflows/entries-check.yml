@@ -1,5 +1,7 @@
 # Checks the entries of every pull request and push without any key: the same checks as
-# tuf-publish (form, references, serials against the published state), without network.
+# tuf-publish (form, references, serials and unchanged targets against every published state,
+# and the network checks: cosign signatures of own images, packages and their signatures,
+# image sizes), and the tests of the signing tool.
 name: entries-check
 
 on:
@@ -13,7 +15,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,15 +24,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
       - name: Install the signing tool's libraries (pinned by hash)
         run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: Tests of the signing tool
+        run: python -I -m unittest discover -s tools -p 'test_*.py' -v
       - name: Check
         run: |
           set -eu
-          if git ls-remote --exit-code origin refs/heads/tuf > /dev/null; then
-            git worktree add tuf origin/tuf
-            python tools/tufrepo.py check --entries entries --repo tuf --offline
-            python tools/tufrepo.py verify --repo tuf
+          if git rev-parse -q --verify refs/remotes/origin/tuf > /dev/null; then
+            git worktree add --detach tuf origin/tuf
+            python tools/tufrepo.py check --entries entries --repo tuf
+            # an expired list is a warning here: the pull request may be the one that repairs it
+            python tools/tufrepo.py verify --repo tuf --allow-expired
           else
-            python tools/tufrepo.py check --entries entries --offline
+            python tools/tufrepo.py check --entries entries
           fi

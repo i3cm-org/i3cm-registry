@@ -22,7 +22,8 @@
 
 The list is a [TUF](https://theupdateframework.io/) repository. People and agents propose
 entries by pull request on `main`; only the workflows of this repository sign, and they write
-the signed state to the branch `tuf`, which nobody else writes.
+the signed state to the branch `tuf`. That nobody else writes `tuf` and that every change to
+`main` is reviewed is enforced by the settings below, not by the workflows themselves.
 
 ```
 main:  entries/images/<registry>/<path>/<version>.json   image by digest, with its roles
@@ -31,9 +32,9 @@ main:  entries/images/<registry>/<path>/<version>.json   image by digest, with i
        entries/releases/<set>.json                      release set: images per role, modules, start range
        entries/keys/cosign-<n>.pub, keys/wasm-<n>.pub   public keys (cosign for images, ed25519 for packages)
        entries/reserved.json                            short names and module prefixes reserved for i3cm-org
-       schema/entries.schema.json                       form of the JSON entries
+       schema/entries.schema.json                       form of the JSON entries (description; the tool decides)
        tuf-config.json                                  public keys, thresholds and expiry of the four roles
-       tools/tufrepo.py                                 the signing tool (python-tuf, pinned by hash)
+       tools/tufrepo.py                                 the signing tool (python-tuf, pinned by hash), and its tests
 tuf:   metadata/<n>.root.json  <n>.targets.json  <n>.snapshot.json  timestamp.json
        targets/<dir>/<sha256>.<name>                    every entry, by hash (consistent snapshots)
 ```
@@ -43,10 +44,22 @@ the first root, `metadata/1.root.json`, is built into its image.
 
 | Workflow | When | What |
 |---|---|---|
-| `entries-check` | every pull request and push | checks the entries without any key |
-| `tuf-publish` | after a merge into `main` that changes `entries/` | checks the entries again (cosign signature of own images, packages and their signatures), signs `targets`, `snapshot` and `timestamp` |
-| `tuf-timestamp` | daily | signs a new `timestamp`, renews `snapshot` and `targets` before they expire, opens an issue when the root expires within 90 days or the workflow fails twice in a row |
-| `tuf-root` | by hand | writes the next root (the first run: the first root and the first state) |
+| `entries-check` | every pull request and push | the tests of the signing tool, and all checks of `tuf-publish` without any key |
+| `network-check` | pull requests that change `tools/`, by hand | dry run of the network checks against a local registry and throwaway keys |
+| `tuf-publish` | after a merge into `main` that changes `entries/`, by hand, or started by `tuf-timestamp` | checks the entries again, signs `targets`, `snapshot` and `timestamp` |
+| `tuf-timestamp` | daily | signs a new `timestamp`, renews `snapshot` and `targets` before they expire, opens an issue when the root expires within 90 and within 60 days or the workflow fails twice in a row, and starts `tuf-publish` when entries on `main` are still unsigned |
+| `tuf-root` | by hand | writes the next root (the first run: the first root and the first state), then signs the rest again under it |
+
+The checks: strict JSON (no duplicate keys, no floating point numbers), exact fields per kind,
+paths, image names in canonical form, references between entries, the bounds the reader in
+i3cm-start applies; the image of i3cm-start is `own`, signed with cosign, and carries the role
+`start` alone; each package lies under a prefix of `reserved.json`. Against every state ever
+published: an image, module or worker target never changes (only `withdrawn` from `false` to
+`true`; for anything else publish a new version), a changed release set needs a higher `serial`,
+and serials never go back. With network access: the cosign signature of every own image by its
+digest, every package and its signature (ed25519 over the SHA-256 of the package, against
+`keys/wasm-<n>.pub`), and the packed size of every image per platform (`imageBytes`, read with
+`skopeo`; never written by hand). A missing `cosign` or `skopeo` is an error.
 
 | Role | Expires after | Signed |
 |---|---|---|
@@ -55,14 +68,33 @@ the first root, `metadata/1.root.json`, is built into its image.
 | `snapshot` | 30 days | on every publication, and daily when less than 10 days are left |
 | `timestamp` | 7 days | daily |
 
-Each role has one ed25519 key, kept as a secret of this repository. The image entry of a release
-build is proposed by the release workflow of the repository that built the image; release sets
-are written by hand. A changed release set needs a higher `serial`, and serials never go back.
+Each role has one ed25519 key. Release sets and image entries are written by hand today; that
+the release workflow of the building repository proposes the image entry of a release by pull
+request is planned. `summary` of a module entry (the catalog text) is planned as well; the
+tool refuses it until it writes it itself.
+
+### Settings this repository needs
+
+The workflows read their secrets from the environment of the job; GitHub takes a secret of the
+environment before a secret of the repository with the same name, so the workflows work the
+same either way. The separation of the root key exists only once the secrets are where this
+table puts them.
+
+| Setting | Value |
+|---|---|
+| Visibility | public (the list is read without signing in) |
+| Environment `tuf-root` | secrets `TUF_ROOT_KEY` (and `TUF_ROOT_KEY_NEXT` only while the root key changes); deployment branches: `main` only; required reviewer: the owner of the list |
+| Environment `tuf-publish` | secrets `TUF_TARGETS_KEY`, `TUF_SNAPSHOT_KEY`, `TUF_TIMESTAMP_KEY`; deployment branches: `main` only |
+| Secrets of the repository | none of the five above |
+| Branch `main` | pull request with one approving review, review of code owners, no force push, no deletion |
+| Branch `tuf` | no force push, no deletion; written only by the workflows (`github-actions` allowed to bypass), by no person |
+| Actions | default workflow permissions: read (each workflow asks for what it needs) |
 
 To check entries locally:
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install --no-deps --require-hashes -r tools/requirements.txt
+.venv/bin/python -I -m unittest discover -s tools -p 'test_*.py'
 .venv/bin/python tools/tufrepo.py check --entries entries --offline
 ```
 

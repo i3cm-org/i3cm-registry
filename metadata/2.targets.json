@@ -1,0 +1,34 @@
+{
+ "signatures": [
+  {
+   "keyid": "62575649047d3f2ebdf296525233c29e3428c3a95d0a9c66b8f97c31204cc427",
+   "sig": "0570f3c4b951b9d89c77ad58e5460039df97aa84b45a96b24cc0cf496771d425e8f937eadef509b23532424424177e6de7e7b06e4be368a58bec425ae5baba01"
+  }
+ ],
+ "signed": {
+  "_type": "targets",
+  "expires": "2027-06-05T21:04:47Z",
+  "spec_version": "1.0.31",
+  "targets": {
+   "keys/cosign-1.pub": {
+    "hashes": {
+     "sha256": "8838b4e2f29b68a294bb1a9dd23726758dac33780a323ddd84c1cdd96cf757ef"
+    },
+    "length": 178
+   },
+   "keys/wasm-1.pub": {
+    "hashes": {
+     "sha256": "d51d501dc8706ece0321443a41fee83982ed38a451cd6284a4f4a48e263f4d88"
+    },
+    "length": 65
+   },
+   "reserved.json": {
+    "hashes": {
+     "sha256": "f683b1e023a597d9e86433a81bd7c8a3298f5a32afeb05e1e773cdd754b21b4b"
+    },
+    "length": 277
+   }
+  },
+  "version": 2
+ }
+}

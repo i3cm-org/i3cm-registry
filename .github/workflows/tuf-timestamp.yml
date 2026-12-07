@@ -1,0 +1,94 @@
+# Daily: signs a new timestamp, renews snapshot (under 10 days left) and targets (under 60 days
+# left), opens an issue when the root has 90 or fewer days left, and one when this workflow
+# fails twice in a row. Writes one commit to the branch tuf.
+name: tuf-timestamp
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tuf-write
+  cancel-in-progress: false
+
+jobs:
+  timestamp:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: tuf-publish
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the signing tool's libraries (pinned by hash)
+        run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: Branch tuf
+        run: git worktree add -B tuf tuf origin/tuf
+      - name: Sign
+        id: sign
+        env:
+          TUF_TARGETS_KEY: ${{ secrets.TUF_TARGETS_KEY }}
+          TUF_SNAPSHOT_KEY: ${{ secrets.TUF_SNAPSHOT_KEY }}
+          TUF_TIMESTAMP_KEY: ${{ secrets.TUF_TIMESTAMP_KEY }}
+        run: python tools/tufrepo.py timestamp --repo tuf --config tuf-config.json
+      - name: Verify with python-tuf
+        run: python tools/tufrepo.py verify --repo tuf
+      - name: Commit to tuf
+        run: |
+          set -eu
+          cd tuf
+          git config user.name "i3cm-registry"
+          git config user.email "i3cm-registry@users.noreply.github.com"
+          git add -A
+          git commit -q -m "timestamp: from main $GITHUB_SHA"
+          cd ..
+          git push origin tuf
+      - name: Issue when the root expires soon
+        if: steps.sign.outputs.root-days != '' && fromJSON(steps.sign.outputs.root-days) <= 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ steps.sign.outputs.root-days }}
+        run: |
+          set -eu
+          title="Root of the signed list expires in $DAYS days"
+          [ "$DAYS" -le 60 ] && title="$title (second notice)"
+          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "Run the workflow tuf-root to write the next root before it expires."
+          fi
+
+  # Two failures in a row open an issue.
+  alarm:
+    needs: timestamp
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          prev=$(gh run list -R "$GITHUB_REPOSITORY" --workflow tuf-timestamp.yml --status completed \
+                   --limit 5 --json databaseId,conclusion \
+                   --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)][0].conclusion")
+          echo "previous run: $prev"
+          [ "$prev" = failure ] || exit 0
+          title="tuf-timestamp failed twice in a row"
+          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID failed, and so did the run before it. Without a new timestamp the list expires within 7 days."
+          fi

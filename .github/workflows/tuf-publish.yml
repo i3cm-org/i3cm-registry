@@ -1,0 +1,71 @@
+# Signs a new state of the list after a merge into main that changes entries/: checks every
+# entry (strict form, references, serials against the published state, cosign signatures of own
+# images, packages and their signatures), then writes targets, snapshot and timestamp in one
+# commit to the branch tuf. Can be started by hand for the same work.
+name: tuf-publish
+
+on:
+  push:
+    branches: [main]
+    paths: ["entries/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tuf-write
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: tuf-publish
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
+      - name: Install the signing tool's libraries (pinned by hash)
+        run: python -m pip install --no-deps --require-hashes -r tools/requirements.txt
+      - name: Branch tuf
+        id: branch
+        run: |
+          if git ls-remote --exit-code origin refs/heads/tuf > /dev/null; then
+            git worktree add -B tuf tuf origin/tuf
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no branch tuf yet: tuf-root writes the first state"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Sign
+        if: steps.branch.outputs.present == 'true'
+        env:
+          TUF_TARGETS_KEY: ${{ secrets.TUF_TARGETS_KEY }}
+          TUF_SNAPSHOT_KEY: ${{ secrets.TUF_SNAPSHOT_KEY }}
+          TUF_TIMESTAMP_KEY: ${{ secrets.TUF_TIMESTAMP_KEY }}
+        run: python tools/tufrepo.py publish --repo tuf --entries entries --config tuf-config.json
+      - name: Verify with python-tuf
+        if: steps.branch.outputs.present == 'true'
+        run: python tools/tufrepo.py verify --repo tuf
+      - name: Commit to tuf
+        if: steps.branch.outputs.present == 'true'
+        run: |
+          set -eu
+          cd tuf
+          git config user.name "i3cm-registry"
+          git config user.email "i3cm-registry@users.noreply.github.com"
+          git add -A
+          git commit -q -m "publish: entries of main $GITHUB_SHA"
+          cd ..
+          git push origin tuf
+          git -C tuf log -1 --stat >> "$GITHUB_STEP_SUMMARY"

@@ -18,11 +18,59 @@
 
 **This repository** is the signed list of images and module packages that i3cm-start trusts.
 
-## Contents
+## How the list is built
 
-The dependency tree of i3cm modules (DEC-128): `registry.json` lists every released module with
-version, required modules, the SHA-256 of its package, where package and signature are, and which
-signing key (ed25519, hex) signed it. The operator's admin console reads it, offers the modules
-and installs packages after checking signature and checksum.
+The list is a [TUF](https://theupdateframework.io/) repository. People and agents propose
+entries by pull request on `main`; only the workflows of this repository sign, and they write
+the signed state to the branch `tuf`, which nobody else writes.
+
+```
+main:  entries/images/<registry>/<path>/<version>.json   image by digest, with its roles
+       entries/modules/<name>/<version>.json            module package: URL, SHA-256, length, signature
+       entries/workers/<name>/<version>.json            worker package, same form
+       entries/releases/<set>.json                      release set: images per role, modules, start range
+       entries/keys/cosign-<n>.pub, keys/wasm-<n>.pub   public keys (cosign for images, ed25519 for packages)
+       entries/reserved.json                            short names and module prefixes reserved for i3cm-org
+       schema/entries.schema.json                       form of the JSON entries
+       tuf-config.json                                  public keys, thresholds and expiry of the four roles
+       tools/tufrepo.py                                 the signing tool (python-tuf, pinned by hash)
+tuf:   metadata/<n>.root.json  <n>.targets.json  <n>.snapshot.json  timestamp.json
+       targets/<dir>/<sha256>.<name>                    every entry, by hash (consistent snapshots)
+```
+
+i3cm-start reads the list from `https://raw.githubusercontent.com/i3cm-org/i3cm-registry/tuf/`;
+the first root, `metadata/1.root.json`, is built into its image.
+
+| Workflow | When | What |
+|---|---|---|
+| `entries-check` | every pull request and push | checks the entries without any key |
+| `tuf-publish` | after a merge into `main` that changes `entries/` | checks the entries again (cosign signature of own images, packages and their signatures), signs `targets`, `snapshot` and `timestamp` |
+| `tuf-timestamp` | daily | signs a new `timestamp`, renews `snapshot` and `targets` before they expire, opens an issue when the root expires within 90 days or the workflow fails twice in a row |
+| `tuf-root` | by hand | writes the next root (the first run: the first root and the first state) |
+
+| Role | Expires after | Signed |
+|---|---|---|
+| `root` | 365 days | by hand (`tuf-root`) |
+| `targets` | 180 days | on every publication, and daily when less than 60 days are left |
+| `snapshot` | 30 days | on every publication, and daily when less than 10 days are left |
+| `timestamp` | 7 days | daily |
+
+Each role has one ed25519 key, kept as a secret of this repository. The image entry of a release
+build is proposed by the release workflow of the repository that built the image; release sets
+are written by hand. A changed release set needs a higher `serial`, and serials never go back.
+
+To check entries locally:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install --no-deps --require-hashes -r tools/requirements.txt
+.venv/bin/python tools/tufrepo.py check --entries entries --offline
+```
+
+## `registry.json`
+
+The earlier, unsigned dependency tree of i3cm modules: every released module with version,
+required modules, the SHA-256 of its package, where package and signature are, and which signing
+key (ed25519, hex) signed it. The operator's admin console of the kernel still reads it until it
+reads the signed list.
 
 License: Apache-2.0.

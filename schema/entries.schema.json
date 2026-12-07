@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/i3cm-org/i3cm-registry/schema/entries.schema.json",
+  "title": "Entries of the signed list of i3cm-org",
+  "description": "One schema per kind of JSON entry under entries/. The path decides the kind; tools/tufrepo.py check is the authority and also checks paths, references and serials.",
+  "$defs": {
+    "version": {"type": "string", "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"},
+    "semver": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"},
+    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}$"},
+    "ref": {
+      "type": "object", "additionalProperties": false, "required": ["url", "sha256", "length"],
+      "properties": {
+        "url": {"type": "string", "pattern": "^https://"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "length": {"type": "integer", "minimum": 1}
+      }
+    },
+    "image": {
+      "description": "images/<registry>/<path>/<version>.json",
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "kind", "name", "version", "digest", "roles", "source", "withdrawn"],
+      "properties": {
+        "format": {"const": 1}, "kind": {"const": "image"},
+        "name": {"type": "string"}, "version": {"$ref": "#/$defs/version"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "roles": {"type": "array", "minItems": 1, "uniqueItems": true,
+                  "items": {"enum": ["kernel", "kernel-cli", "pkg", "db", "db-cli", "drone", "secret", "relay", "egress", "proxy", "ui", "runner", "assets", "start"]}},
+        "platforms": {}, "imageBytes": {},
+        "source": {"enum": ["own", "foreign", "mirror"]},
+        "origin": {"type": "string"},
+        "cosignKey": {"type": ["string", "null"], "pattern": "^cosign-[1-9][0-9]*$"},
+        "asset": {"type": "string"},
+        "withdrawn": {"type": "boolean"}
+      }
+    },
+    "package": {
+      "description": "modules/<name>/<version>.json and workers/<name>/<version>.json; summary is written by the workflow",
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "kind", "name", "version", "package", "sig", "withdrawn"],
+      "properties": {
+        "format": {"const": 1}, "kind": {"enum": ["module", "worker"]},
+        "name": {"type": "string"}, "version": {"$ref": "#/$defs/version"},
+        "package": {"$ref": "#/$defs/ref"}, "sig": {"$ref": "#/$defs/ref"},
+        "requires": {"type": "array", "items": {"type": "string"}},
+        "withdrawn": {"type": "boolean"}
+      }
+    },
+    "release": {
+      "description": "releases/<set>.json",
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "kind", "set", "serial", "start", "images", "kernel", "withdrawn"],
+      "properties": {
+        "format": {"const": 2}, "kind": {"const": "release"},
+        "set": {"$ref": "#/$defs/name"},
+        "serial": {"type": "integer", "minimum": 1},
+        "start": {"type": "object", "additionalProperties": false, "required": ["min", "max"],
+                  "properties": {"min": {"$ref": "#/$defs/semver"}, "max": {"$ref": "#/$defs/semver"}}},
+        "images": {"type": "object",
+                   "propertyNames": {"enum": ["db", "kernel", "proxy", "drone", "runner", "ui", "egress"]},
+                   "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["name", "version"],
+                                            "properties": {"name": {"type": "string"}, "version": {"$ref": "#/$defs/version"}}}},
+        "kernel": {"type": "object", "additionalProperties": false, "required": ["features"],
+                   "properties": {"features": {"type": "array", "items": {"$ref": "#/$defs/name"}},
+                                  "upgradesFrom": {"type": "array", "items": {"$ref": "#/$defs/name"}}}},
+        "modules": {"type": "object", "additionalProperties": {"type": "string"}},
+        "workers": {"type": "object", "additionalProperties": {"type": "string"}},
+        "sources": {},
+        "withdrawn": {"type": "boolean"}
+      }
+    },
+    "reserved": {
+      "description": "reserved.json",
+      "type": "object", "additionalProperties": false,
+      "required": ["format", "kind", "shortNames", "modulePrefixes"],
+      "properties": {
+        "format": {"const": 1}, "kind": {"const": "reserved"},
+        "shortNames": {"type": "array", "items": {"type": "string"}},
+        "modulePrefixes": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}
